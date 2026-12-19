@@ -50,7 +50,13 @@ $env:ANDROID_HOME='D:\Android\Sdk'
 
 *   已在 SyncClipboard 服务端 **v3.3.5** 上验证文本和文件的 HTTP/JSON 协议。
 *   官方服务端不提供 ETag；插件会回退到 profile hash 判重，不会因此报错。
-*   服务端 v3.3.0+ 的 `transferDataHash` 是可选字段，插件上传文件时会主动携带。
+*   服务端 v3.3.0+ 的 `transferDataHash` 是可选字段；插件能解析并兼容该字段，当前文本上传无需提供。
+
+## 升级注意
+
+旧版插件（<= 0.1.3）上传的中文/emoji 文本可能已在服务端历史中留下损坏记录（`hasData=true, dataName=null`）。新版插件收到这类 Text profile 时会降级为内联文本并写警告日志，但服务端按 hash 复用旧记录，**重新上传同一文本不会自动修复这些已存在的记录**，PC 端仍可能收不到。
+
+升级插件后请删除受影响的服务端历史记录，再用新版插件或桌面端重新上传；无法操作服务端历史时，可由服务端管理员清理对应记录/当前 `SyncClipboard.json`。
 
 ## Phase 1 已知限制
 
