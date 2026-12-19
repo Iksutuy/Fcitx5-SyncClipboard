@@ -30,6 +30,7 @@ import org.fcitx.fcitx5.android.common.ipc.IClipboardEntryTransformer
 import org.fcitx.fcitx5.android.common.ipc.bindFcitxRemoteService
 import org.fcitx.fcitx5.android.plugin.clipboard_sync.network.HashUtils
 import org.fcitx.fcitx5.android.plugin.clipboard_sync.network.SyncClient
+import org.fcitx.fcitx5.android.plugin.clipboard_sync.network.SyncProtocol
 
 class MainService : FcitxPluginService() {
 
@@ -338,8 +339,14 @@ class MainService : FcitxPluginService() {
 
             val data = SyncClient.downloadDetails(this, url, user, pass, partialData, downloadUri)
             val remoteText = data.text
-            val isInline = data.type == "Text" || !data.hasData || data.dataName.isNullOrEmpty()
+            val isInline = SyncProtocol.isInlineText(data)
             Log.d(TAG, "[Pull] type=${data.type}, hasData=${data.hasData}, dataName=${data.dataName}, textChars=${remoteText.length}")
+
+            if (remoteText == state.remoteText()) {
+                state.remoteApplied(remoteText, data.hash, newETag)
+                Log.d(TAG, "[Pull] Remote content unchanged")
+                return true
+            }
 
             if (!isInline && !isUsableUri(remoteText)) {
                 Log.w(TAG, "[Pull] Remote ${data.type} has no usable URI; not updating clipboard")

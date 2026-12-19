@@ -48,6 +48,8 @@ object SyncProtocol {
         )
     }
 
+    fun isInlineText(data: ClipboardData): Boolean = data.type == "Text"
+
     fun jsonUrl(serverUrl: String): HttpUrl {
         val base = normalizeBase(serverUrl)
         if (base.encodedPath.endsWith("/SyncClipboard.json", ignoreCase = true)) {

@@ -81,4 +81,17 @@ class SyncProtocolTest {
         val encoded = SyncProtocol.encode(SyncProtocol.textData("x"))
         assertFalse(encoded.contains("transferDataHash"))
     }
+
+    @Test
+    fun onlyTextProfilesAreInline() {
+        assertTrue(SyncProtocol.isInlineText(SyncProtocol.textData("x").copy(hasData = true, dataName = "")))
+        assertFalse(SyncProtocol.isInlineText(ClipboardData(type = "File", text = "f", hasData = true, dataName = "f")))
+        assertFalse(SyncProtocol.isInlineText(ClipboardData(type = "Image", text = "i", hasData = true, dataName = "i")))
+    }
+
+    @Test
+    fun decodeCoercesNullSizeToDefault() {
+        val body = """{"type":"Text","hash":"H","text":"x","hasData":false,"size":null}"""
+        assertEquals(0L, SyncProtocol.decode(body).size)
+    }
 }
