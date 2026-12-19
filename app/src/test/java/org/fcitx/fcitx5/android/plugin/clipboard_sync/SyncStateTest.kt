@@ -82,10 +82,13 @@ class SyncStateTest {
     }
 
     @Test
-    fun echoIsIgnoredOnceThenLaterSameTextUploads() {
-        val state = SyncState()
+    fun echoIsIgnoredWithinTtlThenLaterSameTextUploads() {
+        var now = 0L
+        val state = SyncState { now }
         state.remoteApplied("R", "H", "etag")
+        now += 100_000_000L
         assertFalse(state.onLocalText("R"))
+        now += 2_000_000_001L
         assertTrue(state.onLocalText("R"))
         assertEquals("R", state.pendingForUpload())
     }
@@ -99,10 +102,24 @@ class SyncStateTest {
     }
 
     @Test
-    fun copySameAsRemoteBaselineAfterAnotherPendingIsNotIgnored() {
-        val state = SyncState()
+    fun delayedEchoDoesNotOverwriteNewerPendingUpload() {
+        var now = 0L
+        val state = SyncState { now }
+        state.remoteApplied("R", "H", "etag")
+        now += 100_000_000L
+        assertTrue(state.onLocalText("B"))
+        now += 100_000_000L
+        assertFalse(state.onLocalText("R"))
+        assertEquals("B", state.pendingForUpload())
+    }
+
+    @Test
+    fun copySameAsRemoteAfterEchoWindowIsNotIgnored() {
+        var now = 0L
+        val state = SyncState { now }
         state.remoteApplied("R", "H", "etag")
         assertTrue(state.onLocalText("B"))
+        now += 2_000_000_001L
         assertTrue(state.onLocalText("R"))
         assertEquals("R", state.pendingForUpload())
     }

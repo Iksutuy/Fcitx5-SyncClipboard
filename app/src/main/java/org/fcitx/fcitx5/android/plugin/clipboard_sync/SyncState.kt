@@ -5,10 +5,13 @@ package org.fcitx.fcitx5.android.plugin.clipboard_sync
  * each other. All methods are synchronized because the Fcitx binder thread, the
  * worker coroutine and the preference listener all access the same service instance.
  */
-class SyncState {
+class SyncState(
+    private val nanoTime: () -> Long = { System.nanoTime() }
+) {
     private var pendingUpload: String? = null
     private var lastRemoteText: String? = null
     private var lastAppliedRemoteText: String? = null
+    private var echoDeadlineNanos: Long = 0
     private var lastRemoteHash: String = ""
     private var lastETag: String? = null
     private var consecutiveFailures: Int = 0
@@ -16,13 +19,18 @@ class SyncState {
 
     @Synchronized
     fun onLocalText(text: String): Boolean {
-        if (text == lastAppliedRemoteText && pendingUpload == null) {
-            // Consume the expectation: Fcitx may deliver the echo of our own
-            // setPrimaryClip call. A later user copy of the same text must upload.
-            lastAppliedRemoteText = null
+        val now = nanoTime()
+        val expectedEcho = lastAppliedRemoteText
+        if (expectedEcho != null && text == expectedEcho && now <= echoDeadlineNanos) {
+            // Fcitx transforms clipboard callbacks off the main thread, so the
+            // echo of our own setPrimaryClip may arrive after a newer local copy.
+            // Keep the expectation for the whole TTL so that delayed echo cannot
+            // replace a newer pending upload.
             return false
         }
-        lastAppliedRemoteText = null
+        if (expectedEcho != null && now > echoDeadlineNanos) {
+            lastAppliedRemoteText = null
+        }
         pendingUpload = text
         return true
     }
@@ -76,6 +84,7 @@ class SyncState {
     private fun remoteAppliedLocked(text: String, hash: String, etag: String?) {
         lastRemoteText = text
         lastAppliedRemoteText = text
+        echoDeadlineNanos = nanoTime() + ECHO_TTL_NANOS
         if (hash.isNotEmpty()) {
             lastRemoteHash = hash
         }
@@ -183,6 +192,7 @@ class SyncState {
         if (clearLastText) {
             lastRemoteText = null
             lastAppliedRemoteText = null
+            echoDeadlineNanos = 0
         }
     }
 
@@ -209,5 +219,6 @@ class SyncState {
     private companion object {
         const val MAX_BACKOFF_MS = 60_000L
         const val MAX_BACKOFF_SHIFT = 6
+        const val ECHO_TTL_NANOS = 2_000_000_000L
     }
 }
