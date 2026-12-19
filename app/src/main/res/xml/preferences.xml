@@ -8,6 +8,12 @@
         app:summary="@string/quick_sync_summary"
         app:defaultValue="true" />
 
+    <SwitchPreferenceCompat
+        app:key="background_sync"
+        app:title="@string/background_sync"
+        app:summary="@string/background_sync_summary"
+        app:defaultValue="true" />
+
     <EditTextPreference
         app:key="server_address"
         app:title="@string/server_address"

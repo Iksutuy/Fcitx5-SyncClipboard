@@ -1,11 +1,11 @@
 package org.fcitx.fcitx5.android.plugin.clipboard_sync
 
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.BroadcastReceiver
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Handler
@@ -13,67 +13,77 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.preference.PreferenceManager
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.fcitx.fcitx5.android.common.FcitxPluginService
 import org.fcitx.fcitx5.android.common.ipc.FcitxRemoteConnection
 import org.fcitx.fcitx5.android.common.ipc.IClipboardEntryTransformer
 import org.fcitx.fcitx5.android.common.ipc.bindFcitxRemoteService
+import org.fcitx.fcitx5.android.plugin.clipboard_sync.network.HashUtils
 import org.fcitx.fcitx5.android.plugin.clipboard_sync.network.SyncClient
 
 class MainService : FcitxPluginService() {
 
     companion object {
         private const val TAG = "FcitxClipboardSync"
-        private const val DEFAULT_INTERVAL = 3 // seconds
+        private const val REBIND_DELAY_MS = 5_000L
+        private const val IDLE_DELAY_MS = 60_000L
+        private const val MIN_INTERVAL_SECONDS = 1L
+        private const val MAX_INTERVAL_SECONDS = 60L
     }
 
-    private lateinit var connection: FcitxRemoteConnection
     private lateinit var prefs: SharedPreferences
+    private var scope: CoroutineScope? = null
     private var syncJob: Job? = null
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var connection: FcitxRemoteConnection? = null
+    private var receiverRegistered = false
+    private var prefsRegistered = false
+    private var rebindScheduled = false
+    private val state = SyncState()
+    private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
     private val mainHandler = Handler(Looper.getMainLooper())
-
-    private var lastETag: String? = null
     private val powerManager by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
-    
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    Log.d(TAG, "Screen off, stopping sync")
-                    stopPeriodicSync()
+                    if (!prefs.getBoolean("background_sync", true)) {
+                        Log.d(TAG, "Screen off with background sync disabled, stopping worker")
+                        stopWorker()
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    Log.d(TAG, "Screen on, restarting sync")
-                    startPeriodicSync()
+                    Log.d(TAG, "Screen on, ensuring sync worker")
+                    wakeOrStartWorker()
                 }
                 PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
-                    Log.d(TAG, "Power save mode changed, restarting sync")
-                    startPeriodicSync()
+                    Log.d(TAG, "Power save mode changed, waking worker")
+                    wakeSignal.trySend(Unit)
                 }
             }
         }
     }
 
-    // Cache to avoid circular updates (Pull -> Local -> Push -> Loop)
-    private var lastLocalContent: String? = null
-    private var lastRemoteContent: String? = null
-    private var lastRemoteHash: String = ""
-
     private val transformer = object : IClipboardEntryTransformer.Stub() {
         override fun getPriority(): Int = 100
 
         override fun transform(clipboardText: String): String {
-            // This is called when user copies text locally
-            if (clipboardText == lastRemoteContent) {
-                // If this change matches what we just pulled, ignore it (don't push back)
+            if (!prefs.getBoolean("quick_sync", true)) {
                 return clipboardText
             }
-
-            if (clipboardText != lastLocalContent) {
-                lastLocalContent = clipboardText
-                Log.d(TAG, "[Push] Detected local change, triggering upload")
-                uploadToCloud(clipboardText)
+            if (state.onLocalText(clipboardText)) {
+                Log.d(TAG, "[Push] Detected local change (${clipboardText.length} chars)")
+                wakeSignal.trySend(Unit)
             }
             return clipboardText
         }
@@ -85,168 +95,284 @@ class MainService : FcitxPluginService() {
         super.onCreate()
         Log.d(TAG, "MainService onCreate")
         prefs = PreferenceManager.getDefaultSharedPreferences(this)
-        
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-        }
-        registerReceiver(screenReceiver, filter)
     }
 
     override fun start() {
         Log.d(TAG, "MainService start")
-        connection = bindFcitxRemoteService(BuildConfig.MAIN_APPLICATION_ID,
+        val currentScope = scope
+        if (currentScope == null || !currentScope.isActive) {
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
+        if (!receiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            }
+            registerReceiver(screenReceiver, filter)
+            receiverRegistered = true
+        }
+        if (!prefsRegistered) {
+            prefs.registerOnSharedPreferenceChangeListener(prefListener)
+            prefsRegistered = true
+        }
+        bindToFcitx()
+        startWorker()
+    }
+
+    override fun stop() {
+        Log.d(TAG, "MainService stop")
+        stopWorker()
+        scope?.cancel()
+        scope = null
+
+        if (receiverRegistered) {
+            runCatching { unregisterReceiver(screenReceiver) }
+            receiverRegistered = false
+        }
+        if (prefsRegistered) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+            prefsRegistered = false
+        }
+
+        connection?.let { current ->
+            runCatching {
+                current.remoteService?.unregisterClipboardEntryTransformer(transformer)
+            }
+            runCatching { unbindService(current) }
+        }
+        connection = null
+    }
+
+    private fun bindToFcitx() {
+        if (connection != null) {
+            return
+        }
+        connection = bindFcitxRemoteService(
+            BuildConfig.MAIN_APPLICATION_ID,
             onDisconnect = {
-                Log.d(TAG, "Disconnected from Fcitx")
-                stopPeriodicSync()
+                Log.w(TAG, "Disconnected from Fcitx; scheduling rebind")
+                val dead = connection
+                connection = null
+                if (dead != null) {
+                    runCatching { unbindService(dead) }
+                }
+                scheduleRebind()
             },
             onConnected = { service ->
                 Log.d(TAG, "Connected to Fcitx")
                 try {
                     service.registerClipboardEntryTransformer(transformer)
-                    startPeriodicSync()
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to register transformer", e)
                 }
+                startWorker()
             }
         )
-        // Listen for preference changes
-        prefs.registerOnSharedPreferenceChangeListener(prefListener)
     }
 
-    override fun stop() {
-        Log.d(TAG, "MainService stop")
-        runCatching { unregisterReceiver(screenReceiver) }
-        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
-        stopPeriodicSync()
-        runCatching {
-            connection.remoteService?.unregisterClipboardEntryTransformer(transformer)
+    private fun scheduleRebind() {
+        if (rebindScheduled) {
+            return
         }
-        unbindService(connection)
-        scope.cancel()
+        rebindScheduled = true
+        mainHandler.postDelayed({
+            rebindScheduled = false
+            if (scope?.isActive == true && connection == null) {
+                Log.d(TAG, "Rebinding Fcitx")
+                bindToFcitx()
+            }
+        }, REBIND_DELAY_MS)
     }
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "quick_sync" || key == "sync_interval") {
-            Log.d(TAG, "Preference changed: $key, restarting sync")
-            startPeriodicSync()
-        }
-    }
-
-    private fun uploadToCloud(text: String) {
-        if (!prefs.getBoolean("quick_sync", true)) {
-            Log.d(TAG, "[Push] Sync disabled, skipping upload")
-            return
-        }
-        val url = prefs.getString("server_address", "") ?: ""
-        val user = prefs.getString("username", "") ?: ""
-        val pass = prefs.getString("password", "") ?: ""
-
-        if (url.isBlank()) return
-        
-        scope.launch {
-            try {
-                SyncClient.putClipboard(this@MainService, url, user, pass, text)
-            } catch (e: Exception) {
-                Log.e(TAG, "[Push] Failed to upload clipboard", e)
+        Log.d(TAG, "Preference changed: $key")
+        when (key) {
+            "quick_sync", "sync_interval", "background_sync" -> {
+                restartWorker()
+            }
+            "server_address", "username", "password" -> {
+                state.invalidateRemote(clearLastText = true)
+                wakeOrStartWorker()
+            }
+            "download_path" -> {
+                state.invalidateRemote(clearLastText = false)
+                wakeOrStartWorker()
             }
         }
     }
 
-    private fun startPeriodicSync() {
-        stopPeriodicSync()
-        
-        val quickSync = prefs.getBoolean("quick_sync", true)
-        if (!quickSync) {
-            Log.d(TAG, "[Pull] Quick sync disabled, stopping background polling")
+    private fun canSyncNow(): Boolean {
+        if (!prefs.getBoolean("quick_sync", true)) {
+            return false
+        }
+        return prefs.getBoolean("background_sync", true) || powerManager.isInteractive
+    }
+
+    private fun currentIntervalMs(): Long {
+        val configured = prefs.getString("sync_interval", "3")?.toLongOrNull() ?: 3L
+        var seconds = configured.coerceIn(MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)
+        if (powerManager.isPowerSaveMode) {
+            seconds = MAX_INTERVAL_SECONDS
+        }
+        return seconds * 1000L
+    }
+
+    private fun wakeOrStartWorker() {
+        if (!canSyncNow()) {
+            stopWorker()
             return
         }
-        
-        Log.d(TAG, "[Pull] Starting periodic sync")
-        syncJob = scope.launch {
+        if (syncJob?.isActive == true) {
+            wakeSignal.trySend(Unit)
+        } else {
+            startWorker()
+        }
+    }
+
+    private fun restartWorker() {
+        stopWorker()
+        startWorker()
+    }
+
+    private fun startWorker() {
+        if (!canSyncNow()) {
+            return
+        }
+        if (syncJob?.isActive == true) {
+            return
+        }
+        val currentScope = scope
+        if (currentScope == null || !currentScope.isActive) {
+            return
+        }
+
+        syncJob = currentScope.launch {
+            Log.d(TAG, "[Sync] Worker started")
             while (isActive) {
-                try {
-                    val interval = prefs.getString("sync_interval", "3")?.toLongOrNull() ?: 3L
-                    var safeInterval = interval.coerceIn(1, 60)
-                    
-                    if (powerManager.isPowerSaveMode) {
-                        safeInterval = 60L
+                val delayMs: Long
+                if (canSyncNow()) {
+                    val success = try {
+                        runSyncCycle()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "[Sync] Cycle failed", e)
+                        false
                     }
-                    
-                    checkRemoteClipboard()
-                    
-                    delay(safeInterval * 1000L)
+                    if (success) {
+                        state.noteSuccess()
+                        delayMs = currentIntervalMs()
+                    } else {
+                        state.noteFailure()
+                        delayMs = state.retryDelayMs(currentIntervalMs())
+                    }
+                } else {
+                    delayMs = IDLE_DELAY_MS
+                }
+
+                Log.d(TAG, "[Sync] Next attempt in ${delayMs}ms")
+                try {
+                    withTimeoutOrNull(delayMs) { wakeSignal.receive() }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "[Pull] Loop error", e)
-                    delay(5000) // Retry delay on error
                 }
             }
         }
     }
 
-    private fun stopPeriodicSync() {
+    private fun stopWorker() {
         syncJob?.cancel()
         syncJob = null
     }
 
-    private suspend fun checkRemoteClipboard() {
+    private suspend fun runSyncCycle(): Boolean {
         val url = prefs.getString("server_address", "") ?: ""
         val user = prefs.getString("username", "") ?: ""
         val pass = prefs.getString("password", "") ?: ""
+        if (url.isBlank()) {
+            return true
+        }
 
-        if (url.isBlank()) return
+        val pending = state.pendingForUpload()
+        if (pending != null) {
+            try {
+                Log.d(TAG, "[Push] Uploading pending local text (${pending.length} chars)")
+                SyncClient.putClipboard(this, url, user, pass, pending)
+                state.uploadSucceeded(pending, HashUtils.sha256(pending))
+                Log.d(TAG, "[Push] Success")
+            } catch (e: Exception) {
+                Log.e(TAG, "[Push] Failed, will retry", e)
+                return false
+            }
+        }
+
+        if (!state.canPull()) {
+            return true
+        }
 
         val downloadPath = prefs.getString("download_path", null)
-        val downloadUri = if (downloadPath != null) Uri.parse(downloadPath) else null
+        val downloadUri = downloadPath?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
 
         try {
-            // 1. Fetch metadata (JSON) only
-            val (partialData, newETag) = SyncClient.fetchClipboardJson(url, user, pass, lastETag)
-            
-            if (newETag != null) {
-                lastETag = newETag
-            }
-            
+            val (partialData, newETag) = SyncClient.fetchClipboardJson(
+                url, user, pass, state.lastEtag()
+            )
             if (partialData == null) {
-                // 304 Not Modified
-                return
+                state.remoteUnchanged(newETag)
+                Log.d(TAG, "[Pull] Not modified")
+                return true
             }
 
-            // 2. Check if hash matches last known remote hash to avoid repeated downloads
-            if (partialData.hash.isNotEmpty() && partialData.hash == lastRemoteHash) {
-                return
+            if (state.shouldSkipDownload(partialData.hash)) {
+                state.remoteSkipped(partialData.hash, newETag)
+                Log.d(TAG, "[Pull] Remote hash unchanged")
+                return true
             }
 
-            // 3. Download full details (files) if changed
+            if (partialData.type != "Text" && downloadUri == null) {
+                Log.w(TAG, "[Pull] Remote ${partialData.type} requires a download directory; will retry after it is configured")
+                state.remoteSkipped(partialData.hash, newETag)
+                return true
+            }
+
             val data = SyncClient.downloadDetails(this, url, user, pass, partialData, downloadUri)
+            val remoteText = data.text
+            val isInline = data.type == "Text" || !data.hasData || data.dataName.isNullOrEmpty()
+            Log.d(TAG, "[Pull] type=${data.type}, hasData=${data.hasData}, dataName=${data.dataName}, textChars=${remoteText.length}")
 
-            // 4. Update hash cache
-            if (data.hash.isNotEmpty()) {
-                lastRemoteHash = data.hash
+            if (!isInline && !isUsableUri(remoteText)) {
+                Log.w(TAG, "[Pull] Remote ${data.type} has no usable URI; not updating clipboard")
+                state.remoteSkipped(data.hash, newETag)
+                return true
             }
 
-            val remoteText = data.text
-            Log.d(TAG, "[Pull] Processed data: type=${data.type}, text=$remoteText")
-            
-            if (remoteText.isNotEmpty() && remoteText != lastLocalContent && remoteText != lastRemoteContent) {
-                Log.d(TAG, "[Pull] Remote content changed, updating local")
-                lastRemoteContent = remoteText
-                lastLocalContent = remoteText // Update local cache to prevent echo
-                
-                withContext(Dispatchers.Main) {
-                    if (data.type == "Text") {
+            withContext(Dispatchers.Main) {
+                if (state.pendingForUpload() != null) {
+                    Log.d(TAG, "[Pull] Local change arrived during pull; discarding remote apply")
+                    return@withContext
+                }
+                state.remoteApplied(remoteText, data.hash, newETag)
+                if (remoteText.isNotEmpty()) {
+                    if (isInline) {
                         updateSystemClipboard(remoteText)
                     } else {
                         updateSystemClipboardWithUri(Uri.parse(remoteText))
                     }
                 }
             }
+            return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "[Pull] Error checking remote clipboard", e)
+            Log.e(TAG, "[Pull] Failed, will retry", e)
+            return false
         }
+    }
+
+    private fun isUsableUri(value: String): Boolean {
+        val scheme = Uri.parse(value).scheme
+        return scheme == "content" || scheme == "file"
     }
 
     private fun updateSystemClipboard(text: String) {
