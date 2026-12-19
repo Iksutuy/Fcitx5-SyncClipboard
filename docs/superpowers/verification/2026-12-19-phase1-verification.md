@@ -17,8 +17,8 @@ Result: `BUILD SUCCESSFUL`.
 | Test suite | Tests | Failures | Errors |
 | --- | ---: | ---: | ---: |
 | `SyncProtocolTest` | 9 | 0 | 0 |
-| `SyncStateTest` | 14 | 0 | 0 |
-| **Total** | **23** | **0** | **0** |
+| `SyncStateTest` | 15 | 0 | 0 |
+| **Total** | **24** | **0** | **0** |
 
 Built artifact: `app/build/outputs/apk/debug/app-debug.apk` (debug) and
 `app/build/outputs/apk/release/app-release.apk`.
@@ -86,8 +86,11 @@ Independent review of the branch found five Important issues; fixes are in commi
    rejects stale in-flight cycle mutations, and a cycle mutex prevents overlapping cycles.
 4. Existing corrupted server history is documented and has a reproduction probe; the
    plugin logs a warning when it encounters the broken profile.
-5. Echo suppression is separated from the upload baseline: an echo expectation is consumed
-   once, and a user copy of the same text is not silently dropped after an upload succeeds.
+5. Echo suppression is separated from the upload baseline, and the echo expectation is
+   bounded by a 2 s TTL. A delayed echo arriving after a newer local copy cannot replace
+   that pending copy; a genuine copy of the same text after the TTL is accepted. This
+   trades away re-copying the exact remote text within 2 s (the server already has that
+   text, so the cost is only that the duplicate is not re-uploaded).
 
 ## Not yet verified on an Android device
 
