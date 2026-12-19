@@ -16,6 +16,8 @@
     
     <string name="quick_sync">开启同步</string>
     <string name="quick_sync_summary">关闭后将停止所有同步服务</string>
+    <string name="background_sync">锁屏后继续同步</string>
+    <string name="background_sync_summary">关闭后将在屏幕关闭时停止轮询，以节省电量</string>
     <string name="please_set_server_address">请先设置服务器地址</string>
     <string name="connecting_to">正在连接到 %s...</string>
     <string name="unknown_error">未知错误</string>
