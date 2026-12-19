@@ -16,11 +16,13 @@ Result: `BUILD SUCCESSFUL`.
 
 | Test suite | Tests | Failures | Errors |
 | --- | ---: | ---: | ---: |
-| `SyncProtocolTest` | 7 | 0 | 0 |
+| `SyncProtocolTest` | 9 | 0 | 0 |
 | `SyncStateTest` | 6 | 0 | 0 |
-| **Total** | **13** | **0** | **0** |
+| **Total** | **15** | **0** | **0** |
 
-Built artifact: `app/build/outputs/apk/debug/app-debug.apk` (7,909,868 bytes at verification time).
+Built artifact: `app/build/outputs/apk/debug/app-debug.apk` (debug) and
+`app/build/outputs/apk/release/app-release.apk` (5,500,987 bytes at verification time).
+The test-signed release artifact is `D:\Project\dist\Fcitx5-SyncClipboard-0.1.4-test.apk`.
 
 ## Protocol probe against SyncClipboard v3.3.5
 
