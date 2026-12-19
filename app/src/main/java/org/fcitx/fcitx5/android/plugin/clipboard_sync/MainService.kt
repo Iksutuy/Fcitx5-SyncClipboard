@@ -22,6 +22,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.fcitx.fcitx5.android.common.FcitxPluginService
@@ -49,8 +51,10 @@ class MainService : FcitxPluginService() {
     private var receiverRegistered = false
     private var prefsRegistered = false
     private var rebindScheduled = false
+    private var connectionGeneration = 0L
     private val state = SyncState()
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val cycleMutex = Mutex()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val powerManager by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
 
@@ -126,6 +130,7 @@ class MainService : FcitxPluginService() {
         stopWorker()
         scope?.cancel()
         scope = null
+        connectionGeneration++
 
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
@@ -149,27 +154,38 @@ class MainService : FcitxPluginService() {
         if (connection != null) {
             return
         }
-        connection = bindFcitxRemoteService(
+        val generation = ++connectionGeneration
+        val newConnection = bindFcitxRemoteService(
             BuildConfig.MAIN_APPLICATION_ID,
             onDisconnect = {
-                Log.w(TAG, "Disconnected from Fcitx; scheduling rebind")
-                val dead = connection
-                connection = null
-                if (dead != null) {
-                    runCatching { unbindService(dead) }
+                if (generation == connectionGeneration) {
+                    Log.w(TAG, "Disconnected from Fcitx; scheduling rebind")
+                    val dead = connection
+                    connection = null
+                    if (dead != null) {
+                        runCatching { unbindService(dead) }
+                    }
+                    scheduleRebind()
                 }
-                scheduleRebind()
             },
             onConnected = { service ->
-                Log.d(TAG, "Connected to Fcitx")
-                try {
-                    service.registerClipboardEntryTransformer(transformer)
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to register transformer", e)
+                if (generation == connectionGeneration) {
+                    Log.d(TAG, "Connected to Fcitx")
+                    try {
+                        service.registerClipboardEntryTransformer(transformer)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to register transformer", e)
+                    }
+                    startWorker()
                 }
-                startWorker()
             }
         )
+        connection = newConnection
+    }
+
+    override fun onDestroy() {
+        stop()
+        super.onDestroy()
     }
 
     private fun scheduleRebind() {
@@ -189,16 +205,16 @@ class MainService : FcitxPluginService() {
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         Log.d(TAG, "Preference changed: $key")
         when (key) {
-            "quick_sync", "sync_interval", "background_sync" -> {
+            "server_address", "username", "password" -> {
+                state.invalidateConfig(clearLastText = true)
                 restartWorker()
             }
-            "server_address", "username", "password" -> {
-                state.invalidateRemote(clearLastText = true)
-                wakeOrStartWorker()
-            }
             "download_path" -> {
-                state.invalidateRemote(clearLastText = false)
-                wakeOrStartWorker()
+                state.invalidateConfig(clearLastText = false)
+                restartWorker()
+            }
+            "quick_sync", "sync_interval", "background_sync" -> {
+                restartWorker()
             }
         }
     }
@@ -254,12 +270,15 @@ class MainService : FcitxPluginService() {
                 val delayMs: Long
                 if (canSyncNow()) {
                     val success = try {
-                        runSyncCycle()
+                        cycleMutex.withLock { runSyncCycle() }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         Log.e(TAG, "[Sync] Cycle failed", e)
                         false
+                    }
+                    if (!isActive) {
+                        break
                     }
                     if (success) {
                         state.noteSuccess()
@@ -285,9 +304,11 @@ class MainService : FcitxPluginService() {
     private fun stopWorker() {
         syncJob?.cancel()
         syncJob = null
+        state.bumpGeneration()
     }
 
     private suspend fun runSyncCycle(): Boolean {
+        val generation = state.generation()
         val url = prefs.getString("server_address", "") ?: ""
         val user = prefs.getString("username", "") ?: ""
         val pass = prefs.getString("password", "") ?: ""
@@ -299,8 +320,11 @@ class MainService : FcitxPluginService() {
         if (pending != null) {
             try {
                 Log.d(TAG, "[Push] Uploading pending local text (${pending.length} chars)")
-                SyncClient.putClipboard(this, url, user, pass, pending)
-                state.uploadSucceeded(pending, HashUtils.sha256(pending))
+                SyncClient.putClipboard(url, user, pass, pending)
+                if (!state.uploadSucceededIfCurrent(generation, pending, HashUtils.sha256(pending))) {
+                    Log.d(TAG, "[Push] Config changed during upload; discarding result")
+                    return false
+                }
                 Log.d(TAG, "[Push] Success")
             } catch (e: Exception) {
                 Log.e(TAG, "[Push] Failed, will retry", e)
@@ -320,20 +344,27 @@ class MainService : FcitxPluginService() {
                 url, user, pass, state.lastEtag()
             )
             if (partialData == null) {
-                state.remoteUnchanged(newETag)
+                if (!state.remoteUnchangedIfCurrent(generation, newETag)) {
+                    Log.d(TAG, "[Pull] Config changed during pull; discarding result")
+                    return false
+                }
                 Log.d(TAG, "[Pull] Not modified")
                 return true
             }
 
             if (state.shouldSkipDownload(partialData.hash)) {
-                state.remoteSkipped(partialData.hash, newETag)
+                if (!state.remoteSkippedIfCurrent(generation, partialData.hash, newETag)) {
+                    return false
+                }
                 Log.d(TAG, "[Pull] Remote hash unchanged")
                 return true
             }
 
-            if (partialData.type != "Text" && downloadUri == null) {
+            if (!SyncProtocol.isInlineText(partialData) && downloadUri == null) {
                 Log.w(TAG, "[Pull] Remote ${partialData.type} requires a download directory; will retry after it is configured")
-                state.remoteSkipped(partialData.hash, newETag)
+                if (!state.remoteSkippedIfCurrent(generation, partialData.hash, newETag)) {
+                    return false
+                }
                 return true
             }
 
@@ -342,31 +373,50 @@ class MainService : FcitxPluginService() {
             val isInline = SyncProtocol.isInlineText(data)
             Log.d(TAG, "[Pull] type=${data.type}, hasData=${data.hasData}, dataName=${data.dataName}, textChars=${remoteText.length}")
 
+            if (!isInline && !isUsableUri(remoteText)) {
+                Log.w(TAG, "[Pull] Remote ${data.type} has no usable URI; not updating clipboard")
+                if (!state.remoteSkippedIfCurrent(generation, data.hash, newETag)) {
+                    return false
+                }
+                return true
+            }
+
+            if (data.type == "Text" && data.hasData && data.dataName.isNullOrEmpty()) {
+                Log.w(
+                    TAG,
+                    "[Pull] Server returned a legacy broken Text profile (hasData=true, dataName=null); " +
+                        "applying inline text. Remove the affected server history record and re-upload to repair PC clients."
+                )
+            }
+
             if (remoteText == state.remoteText()) {
-                state.remoteApplied(remoteText, data.hash, newETag)
+                if (!state.remoteSkippedIfCurrent(generation, data.hash, newETag)) {
+                    return false
+                }
                 Log.d(TAG, "[Pull] Remote content unchanged")
                 return true
             }
 
-            if (!isInline && !isUsableUri(remoteText)) {
-                Log.w(TAG, "[Pull] Remote ${data.type} has no usable URI; not updating clipboard")
-                state.remoteSkipped(data.hash, newETag)
-                return true
-            }
-
-            withContext(Dispatchers.Main) {
-                if (state.pendingForUpload() != null) {
-                    Log.d(TAG, "[Pull] Local change arrived during pull; discarding remote apply")
-                    return@withContext
-                }
-                state.remoteApplied(remoteText, data.hash, newETag)
-                if (remoteText.isNotEmpty()) {
-                    if (isInline) {
-                        updateSystemClipboard(remoteText)
-                    } else {
-                        updateSystemClipboardWithUri(Uri.parse(remoteText))
+            val applied = withContext(Dispatchers.Main) {
+                state.applyRemoteIfCurrent(generation, remoteText, data.hash, newETag) {
+                    when {
+                        remoteText.isEmpty() -> true
+                        isInline -> updateSystemClipboard(remoteText)
+                        else -> updateSystemClipboardWithUri(Uri.parse(remoteText))
                     }
                 }
+            }
+            if (!applied) {
+                if (!state.isCurrent(generation)) {
+                    Log.d(TAG, "[Pull] Config changed during pull; discarding remote apply")
+                    return false
+                }
+                if (state.pendingForUpload() != null) {
+                    Log.d(TAG, "[Pull] Local change arrived during pull; discarding remote apply")
+                    return true
+                }
+                Log.e(TAG, "[Pull] Failed to write remote content to clipboard; will retry")
+                return false
             }
             return true
         } catch (e: CancellationException) {
@@ -382,25 +432,29 @@ class MainService : FcitxPluginService() {
         return scheme == "content" || scheme == "file"
     }
 
-    private fun updateSystemClipboard(text: String) {
+    private fun updateSystemClipboard(text: String): Boolean {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = ClipData.newPlainText("SyncClipboard", text)
             clipboard.setPrimaryClip(clip)
             Log.d(TAG, "[Pull] System clipboard updated (Text)")
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "[Pull] Failed to update system clipboard", e)
+            return false
         }
     }
 
-    private fun updateSystemClipboardWithUri(uri: Uri) {
+    private fun updateSystemClipboardWithUri(uri: Uri): Boolean {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clip = ClipData.newUri(contentResolver, "SyncClipboard", uri)
             clipboard.setPrimaryClip(clip)
             Log.d(TAG, "[Pull] System clipboard updated with URI: $uri")
+            return true
         } catch (e: Exception) {
             Log.e(TAG, "[Pull] Failed to update system clipboard with URI", e)
+            return false
         }
     }
 }

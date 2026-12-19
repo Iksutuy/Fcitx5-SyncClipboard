@@ -2,7 +2,6 @@ package org.fcitx.fcitx5.android.plugin.clipboard_sync.network
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import okhttp3.Credentials
@@ -26,7 +25,6 @@ object SyncClient {
         .build()
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-    private val OCTET_STREAM_TYPE = "application/octet-stream".toMediaType()
 
     private fun failure(prefix: String, response: Response): IOException {
         val body = response.body?.string()?.trim()?.take(MAX_ERROR_BODY).orEmpty()
@@ -156,7 +154,6 @@ object SyncClient {
 
     @Throws(IOException::class)
     fun putClipboard(
-        context: Context,
         serverUrl: String,
         username: String,
         pass: String,
@@ -164,38 +161,8 @@ object SyncClient {
     ) {
         val jsonUrl = SyncProtocol.jsonUrl(serverUrl)
         val credential = Credentials.basic(username, pass)
-
-        val uri = if (content.startsWith("content://") || content.startsWith("file://")) {
-            Uri.parse(content)
-        } else {
-            null
-        }
-
-        if (uri != null) {
-            val fileName = getFileName(context, uri) ?: "unknown_file"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: throw IOException("Unable to read file $uri")
-            Log.d(TAG, "[Push] Uploading file $fileName (${bytes.size} bytes)")
-
-            val fileUrl = SyncProtocol.fileUrl(serverUrl, fileName)
-            val fileBody = bytes.toRequestBody(OCTET_STREAM_TYPE)
-            val fileReq = Request.Builder()
-                .url(fileUrl)
-                .header("Authorization", credential)
-                .put(fileBody)
-                .build()
-
-            client.newCall(fileReq).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw failure("File upload failed", response)
-                }
-            }
-
-            uploadJson(jsonUrl, credential, SyncProtocol.fileData(fileName, bytes))
-        } else {
-            Log.d(TAG, "[Push] Uploading text (${content.length} chars)")
-            uploadJson(jsonUrl, credential, SyncProtocol.textData(content))
-        }
+        Log.d(TAG, "[Push] Uploading text (${content.length} chars)")
+        uploadJson(jsonUrl, credential, SyncProtocol.textData(content))
     }
 
     @Throws(IOException::class)
@@ -215,28 +182,6 @@ object SyncClient {
             }
             Log.d(TAG, "[Push] Success")
         }
-    }
-
-    private fun getFileName(context: Context, uri: Uri): String? {
-        var result: String? = null
-        if (uri.scheme == "content") {
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (index != -1) {
-                        result = cursor.getString(index)
-                    }
-                }
-            }
-        }
-        if (result == null) {
-            result = uri.path
-            val cut = result?.lastIndexOf('/')
-            if (cut != null && cut != -1) {
-                result = result?.substring(cut + 1)
-            }
-        }
-        return result
     }
 
     fun testConnection(serverUrl: String, username: String, pass: String): Result<String> {

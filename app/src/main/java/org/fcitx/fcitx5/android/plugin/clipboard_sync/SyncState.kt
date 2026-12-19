@@ -8,15 +8,21 @@ package org.fcitx.fcitx5.android.plugin.clipboard_sync
 class SyncState {
     private var pendingUpload: String? = null
     private var lastRemoteText: String? = null
+    private var lastAppliedRemoteText: String? = null
     private var lastRemoteHash: String = ""
     private var lastETag: String? = null
     private var consecutiveFailures: Int = 0
+    private var generation: Long = 0
 
     @Synchronized
     fun onLocalText(text: String): Boolean {
-        if (text == lastRemoteText) {
+        if (text == lastAppliedRemoteText && pendingUpload == null) {
+            // Consume the expectation: Fcitx may deliver the echo of our own
+            // setPrimaryClip call. A later user copy of the same text must upload.
+            lastAppliedRemoteText = null
             return false
         }
+        lastAppliedRemoteText = null
         pendingUpload = text
         return true
     }
@@ -26,6 +32,19 @@ class SyncState {
 
     @Synchronized
     fun uploadSucceeded(sent: String, hash: String) {
+        uploadSucceededLocked(sent, hash)
+    }
+
+    @Synchronized
+    fun uploadSucceededIfCurrent(expectedGeneration: Long, sent: String, hash: String): Boolean {
+        if (expectedGeneration != generation) {
+            return false
+        }
+        uploadSucceededLocked(sent, hash)
+        return true
+    }
+
+    private fun uploadSucceededLocked(sent: String, hash: String) {
         if (pendingUpload == sent) {
             pendingUpload = null
         }
@@ -37,15 +56,71 @@ class SyncState {
 
     @Synchronized
     fun remoteApplied(text: String, hash: String, etag: String?) {
+        remoteAppliedLocked(text, hash, etag)
+    }
+
+    @Synchronized
+    fun remoteAppliedIfCurrent(
+        expectedGeneration: Long,
+        text: String,
+        hash: String,
+        etag: String?
+    ): Boolean {
+        if (expectedGeneration != generation) {
+            return false
+        }
+        remoteAppliedLocked(text, hash, etag)
+        return true
+    }
+
+    private fun remoteAppliedLocked(text: String, hash: String, etag: String?) {
         lastRemoteText = text
+        lastAppliedRemoteText = text
         if (hash.isNotEmpty()) {
             lastRemoteHash = hash
         }
         lastETag = etag
     }
 
+    /**
+     * Checks generation/pending state, runs the clipboard write, and only commits
+     * the remote baseline if the write succeeded. The callback runs under this
+     * state's monitor, so a local Fcitx callback cannot interleave between the
+     * pending check and the commit.
+     */
+    @Synchronized
+    fun applyRemoteIfCurrent(
+        expectedGeneration: Long,
+        text: String,
+        hash: String,
+        etag: String?,
+        apply: () -> Boolean
+    ): Boolean {
+        if (expectedGeneration != generation || pendingUpload != null) {
+            return false
+        }
+        if (!apply()) {
+            return false
+        }
+        remoteAppliedLocked(text, hash, etag)
+        return true
+    }
+
     @Synchronized
     fun remoteSkipped(hash: String, etag: String?) {
+        remoteSkippedLocked(hash, etag)
+    }
+
+    @Synchronized
+    fun remoteSkippedIfCurrent(expectedGeneration: Long, hash: String, etag: String?): Boolean {
+        if (expectedGeneration != generation) {
+            return false
+        }
+        remoteSkippedLocked(hash, etag)
+        return true
+    }
+
+    private fun remoteSkippedLocked(hash: String, etag: String?) {
         if (hash.isNotEmpty()) {
             lastRemoteHash = hash
         }
@@ -55,6 +130,15 @@ class SyncState {
     @Synchronized
     fun remoteUnchanged(etag: String?) {
         lastETag = etag
+    }
+
+    @Synchronized
+    fun remoteUnchangedIfCurrent(expectedGeneration: Long, etag: String?): Boolean {
+        if (expectedGeneration != generation) {
+            return false
+        }
+        lastETag = etag
+        return true
     }
 
     @Synchronized
@@ -71,11 +155,34 @@ class SyncState {
     fun canPull(): Boolean = pendingUpload == null
 
     @Synchronized
+    fun generation(): Long = generation
+
+    @Synchronized
+    fun bumpGeneration() {
+        generation++
+    }
+
+    @Synchronized
+    fun isCurrent(expectedGeneration: Long): Boolean = expectedGeneration == generation
+
+    @Synchronized
     fun invalidateRemote(clearLastText: Boolean = false) {
+        invalidateRemoteLocked(clearLastText)
+    }
+
+    @Synchronized
+    fun invalidateConfig(clearLastText: Boolean = false) {
+        generation++
+        invalidateRemoteLocked(clearLastText)
+        consecutiveFailures = 0
+    }
+
+    private fun invalidateRemoteLocked(clearLastText: Boolean) {
         lastRemoteHash = ""
         lastETag = null
         if (clearLastText) {
             lastRemoteText = null
+            lastAppliedRemoteText = null
         }
     }
 
@@ -101,6 +208,6 @@ class SyncState {
 
     private companion object {
         const val MAX_BACKOFF_MS = 60_000L
-        const val MAX_BACKOFF_SHIFT = 5
+        const val MAX_BACKOFF_SHIFT = 6
     }
 }

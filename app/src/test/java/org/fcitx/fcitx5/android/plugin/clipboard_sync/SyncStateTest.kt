@@ -73,4 +73,82 @@ class SyncStateTest {
         assertEquals(3000L, state.retryDelayMs(3000L))
         assertTrue(state.canPull())
     }
+
+    @Test
+    fun retryDelayCapsAtSixtySecondsEvenForOneSecondBase() {
+        val state = SyncState()
+        repeat(10) { state.noteFailure() }
+        assertEquals(60000L, state.retryDelayMs(1000L))
+    }
+
+    @Test
+    fun echoIsIgnoredOnceThenLaterSameTextUploads() {
+        val state = SyncState()
+        state.remoteApplied("R", "H", "etag")
+        assertFalse(state.onLocalText("R"))
+        assertTrue(state.onLocalText("R"))
+        assertEquals("R", state.pendingForUpload())
+    }
+
+    @Test
+    fun copySameAsUploadedTextIsNotIgnored() {
+        val state = SyncState()
+        state.uploadSucceeded("B", "H")
+        assertTrue(state.onLocalText("B"))
+        assertEquals("B", state.pendingForUpload())
+    }
+
+    @Test
+    fun copySameAsRemoteBaselineAfterAnotherPendingIsNotIgnored() {
+        val state = SyncState()
+        state.remoteApplied("R", "H", "etag")
+        assertTrue(state.onLocalText("B"))
+        assertTrue(state.onLocalText("R"))
+        assertEquals("R", state.pendingForUpload())
+    }
+
+    @Test
+    fun applyRemoteIsRejectedWhenPendingUploadExists() {
+        val state = SyncState()
+        state.onLocalText("B")
+        var wroteClipboard = false
+        val applied = state.applyRemoteIfCurrent(state.generation(), "R", "H", "etag") {
+            wroteClipboard = true
+            true
+        }
+        assertFalse(applied)
+        assertFalse(wroteClipboard)
+        assertEquals("B", state.pendingForUpload())
+        assertNull(state.remoteText())
+    }
+
+    @Test
+    fun applyRemoteDoesNotCommitWhenClipboardWriteFails() {
+        val state = SyncState()
+        val applied = state.applyRemoteIfCurrent(state.generation(), "R", "H", "etag") { false }
+        assertFalse(applied)
+        assertNull(state.remoteText())
+        assertNull(state.lastEtag())
+    }
+
+    @Test
+    fun staleGenerationCannotApplyRemoteOrUpload() {
+        val state = SyncState()
+        val generation = state.generation()
+        state.onLocalText("B")
+        state.bumpGeneration()
+        assertFalse(state.applyRemoteIfCurrent(generation, "R", "H", "etag") { true })
+        assertFalse(state.uploadSucceededIfCurrent(generation, "B", "H"))
+        assertEquals("B", state.pendingForUpload())
+    }
+
+    @Test
+    fun invalidateConfigClearsBaselineAndAppliedText() {
+        val state = SyncState()
+        state.remoteApplied("R", "H", "etag")
+        state.invalidateConfig(clearLastText = true)
+        assertNull(state.remoteText())
+        assertFalse(state.shouldSkipDownload("H"))
+        assertNull(state.lastEtag())
+    }
 }
