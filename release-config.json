@@ -1,0 +1,8 @@
+{
+  "repository": "Iksutuy/Fcitx5-SyncClipboard",
+  "versionFile": "VERSION",
+  "changelogFile": "CHANGELOG.md",
+  "releasesDir": "docs/releases",
+  "buildFile": "app/build.gradle.kts",
+  "tagPrefix": "v"
+}
